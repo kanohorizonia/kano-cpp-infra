@@ -2,7 +2,10 @@
 #include <map>
 #include <limits>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <array>
+#include <charconv>
+#else
 #include <pthread.h>
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -14,6 +17,15 @@ extern char** environ;
 #endif
 
 namespace kano::process {
+
+#ifdef _WIN32
+namespace {
+struct CloseWindowsHandle {
+    void operator()(HANDLE InHandle) const { CloseHandle(InHandle); }
+};
+using OwnedWindowsHandle = std::unique_ptr<void, CloseWindowsHandle>;
+} // namespace
+#endif
 
 #if defined(__APPLE__) && defined(KANO_PROCESS_TESTING)
 static thread_local int kano_process_identity_failure = 0;
@@ -29,6 +41,8 @@ struct Session::Impl {
     bool cleanup_unverified = false;
 #ifdef _WIN32
     HANDLE input = nullptr;
+    OwnedWindowsHandle witness_stop_started;
+    OwnedWindowsHandle witness_stop_verified;
     struct PendingInput {
         OVERLAPPED operation{};
         std::string data; // one bounded chunk, independent of caller lifetime
@@ -312,6 +326,42 @@ struct LaunchText {
         return valid && Environment(InOptions, environment);
     }
 };
+
+enum CleanupWitnessHandleSlot : size_t {
+    kWitnessJob, kWitnessWorker, kWitnessOwner, kWitnessStdout, kWitnessStderr,
+    kWitnessReady, kWitnessStopStarted, kWitnessStopVerified
+};
+using WitnessHandles = std::array<HANDLE, Session::cleanup_witness_handle_count>;
+static_assert(kWitnessStopVerified + 1 == Session::cleanup_witness_handle_count);
+
+bool CreateCleanupWitnessChild(LaunchText& InLaunch, WitnessHandles& InInherited,
+    bool InDisableExtensionPoints, PROCESS_INFORMATION& OutProcess) {
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    const DWORD attributeCount = InDisableExtensionPoints ? 2 : 1;
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, attributeCount, 0, &size);
+    std::unique_ptr<void, decltype(&free)> storage(malloc(size), free);
+    if (!storage) { SetLastError(ERROR_OUTOFMEMORY); return false; }
+    startup.lpAttributeList = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.get());
+    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, attributeCount, 0, &size)) return false;
+    BOOL ok = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        InInherited.data(), InInherited.size() * sizeof(HANDLE), nullptr, nullptr);
+    DWORD64 mitigation = PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON;
+    if (ok && InDisableExtensionPoints)
+        ok = UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+            &mitigation, sizeof(mitigation), nullptr, nullptr);
+    if (ok)
+        ok = CreateProcessW(InLaunch.executable.c_str(), &InLaunch.command[0], nullptr, nullptr, TRUE,
+            CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT |
+                EXTENDED_STARTUPINFO_PRESENT,
+            InLaunch.environment.data(), InLaunch.directory.empty() ? nullptr : InLaunch.directory.c_str(),
+            &startup.StartupInfo, &OutProcess);
+    const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    SetLastError(error);
+    return ok != FALSE;
+}
 
 void State(KanoProcess InProcess, SessionResult& OutResult) {
     const DWORD waited = WaitForSingleObject(InProcess->process_info.hProcess, 0);
@@ -795,6 +845,8 @@ SessionResult Session::Stop(int InTimeoutMs) {
         if (!result.ok) result.message = "Previous launch cleanup remains unverified";
         return result;
     }
+    if (mImpl->witness_stop_started && !SetEvent(mImpl->witness_stop_started.get()))
+        return SessionError("Cannot fence cleanup witness before stopping owned Job", GetLastError());
     CloseInput();
     const long long deadline = kano_process_now_ms() + InTimeoutMs;
     KanoUnattendedProcessResult capture{};
@@ -836,6 +888,13 @@ SessionResult Session::Stop(int InTimeoutMs) {
     kano_process_free_unattended_result(&capture);
     if (!result.cleanup_complete) { result.ok = false; result.message = "Owned process cleanup could not be confirmed within budget"; }
     if (result.cleanup_complete) {
+        if (result.ok && mImpl->witness_stop_verified && !SetEvent(mImpl->witness_stop_verified.get())) {
+            result.ok = false; result.system_error = GetLastError();
+            result.message = "Owned process cleanup verified but witness notification failed";
+        }
+        if (mImpl->witness_stop_verified && !result.ok) mImpl->cleanup_unverified = true;
+        mImpl->witness_stop_verified.reset();
+        mImpl->witness_stop_started.reset();
         kano_process_free(mImpl->process); mImpl->process = nullptr;
     }
     return result;
@@ -909,6 +968,154 @@ SessionResult Session::Stop(int InTimeoutMs) {
 }
 
 SessionResult Session::Close() { return Stop(mImpl ? mImpl->options.cleanup_timeout_ms : 5000); }
+
+#ifdef _WIN32
+DetachedResult Session::LaunchCleanupWitness(const SessionOptions& InOptions) {
+    DetachedResult result;
+    if (!mImpl || !mImpl->process || mImpl->witness_stop_verified || !Validate(InOptions)) {
+        result.message = "Cleanup witness requires a live contained Session and valid launch options";
+        return result;
+    }
+    const long long deadline = kano_process_now_ms() + InOptions.startup_timeout_ms;
+    const auto owned = mImpl->process;
+    const HANDLE owner = GetCurrentProcess();
+    OwnedWindowsHandle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    OwnedWindowsHandle stopStarted(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    OwnedWindowsHandle stopVerified(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!ready || !stopStarted || !stopVerified) {
+        result.system_error = GetLastError(); result.message = "Cannot create cleanup witness events"; return result;
+    }
+    const WitnessHandles sources{owned->job, owned->process_info.hProcess, owner,
+        owned->stdout_read, owned->stderr_read, ready.get(), stopStarted.get(), stopVerified.get()};
+    constexpr std::array<DWORD, cleanup_witness_handle_count> access{JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE,
+        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+        0, 0, EVENT_MODIFY_STATE, SYNCHRONIZE, SYNCHRONIZE};
+    WitnessHandles inherited{};
+    std::array<OwnedWindowsHandle, cleanup_witness_handle_count> copies;
+    auto options = InOptions;
+    for (size_t i = 0; i < inherited.size(); ++i) {
+        if (!sources[i] || !DuplicateHandle(owner, sources[i], owner, &inherited[i], access[i], TRUE,
+            access[i] ? 0 : DUPLICATE_SAME_ACCESS)) {
+            result.system_error = sources[i] ? GetLastError() : ERROR_INVALID_HANDLE;
+            result.message = "Cannot duplicate cleanup witness handles"; return result;
+        }
+        copies[i].reset(inherited[i]);
+        options.arguments.push_back(std::to_string(reinterpret_cast<std::uintptr_t>(inherited[i])));
+    }
+    LaunchText launch;
+    if (!launch.Initialize(options)) {
+        result.system_error = GetLastError(); result.message = "Cannot prepare cleanup witness launch"; return result;
+    }
+    PROCESS_INFORMATION process{};
+    if (!CreateCleanupWitnessChild(launch, inherited, options.disable_extension_points, process)) {
+        result.system_error = GetLastError(); result.message = "Cleanup witness launch failed"; return result;
+    }
+    for (auto& copy : copies) copy.reset();
+    OwnedWindowsHandle child(process.hProcess), thread(process.hThread);
+    const auto abortChild = [&] {
+        (void)TerminateProcess(child.get(), 1);
+        return WaitForSingleObject(child.get(), static_cast<DWORD>(options.cleanup_timeout_ms)) == WAIT_OBJECT_0;
+    };
+    try {
+        BOOL inOriginalJob = FALSE;
+        if (!IsProcessInJob(child.get(), owned->job, &inOriginalJob) || inOriginalJob ||
+            !HandleIdentity(child.get(), process.dwProcessId, result.identity)) {
+            result.system_error = inOriginalJob ? ERROR_ACCESS_DENIED : GetLastError();
+        } else if (kano_process_now_ms() >= deadline) {
+            result.system_error = ERROR_TIMEOUT;
+        } else if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
+            result.system_error = GetLastError();
+        } else {
+            const long long remaining = deadline - kano_process_now_ms();
+            const HANDLE observed[] = {child.get(), ready.get()};
+            const DWORD waited = WaitForMultipleObjects(2, observed, FALSE,
+                remaining > 0 ? static_cast<DWORD>(remaining) : 0);
+            result.ok = waited == WAIT_OBJECT_0 + 1 && kano_process_now_ms() <= deadline;
+            if (!result.ok) {
+                if (waited == WAIT_FAILED) result.system_error = GetLastError();
+                else if (waited == WAIT_OBJECT_0) result.system_error = ERROR_ACCESS_DENIED;
+                else result.system_error = ERROR_TIMEOUT;
+            }
+        }
+    } catch (...) {
+        (void)abortChild();
+        throw;
+    }
+    if (!result.ok) {
+        const bool stopped = abortChild();
+        result.message = "Cleanup witness did not authorize the original Session within startup budget";
+        if (!stopped) result.message += "; witness exit unconfirmed";
+        result.identity = {};
+        return result;
+    }
+    mImpl->witness_stop_started = std::move(stopStarted);
+    mImpl->witness_stop_verified = std::move(stopVerified);
+    return result;
+}
+
+bool Session::WaitForCleanupWitness(const std::vector<std::string>& InInheritedHandles,
+    const std::function<bool(const Identity&, const Identity&)>& InAuthorize, int InCleanupTimeoutMs) {
+    if (InInheritedHandles.size() != cleanup_witness_handle_count || !InAuthorize || InCleanupTimeoutMs <= 0)
+        return false;
+    std::array<OwnedWindowsHandle, cleanup_witness_handle_count> handles;
+    WitnessHandles inherited{};
+    for (size_t i = 0; i < inherited.size(); ++i) {
+        const auto& argument = InInheritedHandles[i];
+        const char* const end = argument.data() + argument.size();
+        std::uintptr_t value = 0;
+        const auto parsed = std::from_chars(argument.data(), end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !value) return false;
+        const HANDLE handle = reinterpret_cast<HANDLE>(value);
+        for (size_t previous = 0; previous < i; ++previous)
+            if (inherited[previous] == handle) return false;
+        if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0)) return false;
+        handles[i].reset(handle);
+        inherited[i] = handle;
+    }
+
+    const HANDLE job = inherited[kWitnessJob], worker = inherited[kWitnessWorker], owner = inherited[kWitnessOwner];
+    const DWORD ownerPid = GetProcessId(owner), workerPid = GetProcessId(worker);
+    Identity ownerIdentity, workerIdentity;
+    BOOL workerInJob = FALSE, ownerInJob = FALSE, witnessInJob = FALSE;
+    if (!ownerPid || !workerPid || ownerPid == workerPid || ownerPid == GetCurrentProcessId() ||
+        !HandleIdentity(owner, ownerPid, ownerIdentity) || !HandleIdentity(worker, workerPid, workerIdentity) ||
+        !IsProcessInJob(worker, job, &workerInJob) || !workerInJob ||
+        !IsProcessInJob(owner, job, &ownerInJob) || ownerInJob ||
+        !IsProcessInJob(GetCurrentProcess(), job, &witnessInJob) || witnessInJob ||
+        GetFileType(inherited[kWitnessStdout]) != FILE_TYPE_PIPE ||
+        GetFileType(inherited[kWitnessStderr]) != FILE_TYPE_PIPE ||
+        WaitForSingleObject(inherited[kWitnessStopStarted], 0) != WAIT_TIMEOUT ||
+        WaitForSingleObject(inherited[kWitnessStopVerified], 0) != WAIT_TIMEOUT ||
+        !InAuthorize(ownerIdentity, workerIdentity)) return false;
+
+    Session witness;
+    witness.mImpl->options.cleanup_timeout_ms = InCleanupTimeoutMs;
+    std::unique_ptr<KanoProcessImpl, decltype(&kano_process_free)> retained(
+        static_cast<KanoProcess>(calloc(1, sizeof(KanoProcessImpl))), kano_process_free);
+    if (!retained || !SetEvent(inherited[kWitnessReady])) return false;
+    // Prioritize the verified event if shutdown and owner exit are both signaled.
+    const HANDLE observed[] = {inherited[kWitnessStopVerified], owner};
+    const DWORD waited = WaitForMultipleObjects(2, observed, FALSE, INFINITE);
+    if (waited == WAIT_OBJECT_0) return true;
+    if (waited != WAIT_OBJECT_0 + 1) return false;
+    if (WaitForSingleObject(observed[0], 0) == WAIT_OBJECT_0) return true;
+    // The owner may have terminated members before finishing its proof. Its
+    // pre-termination handles are gone, so a partial Stop cannot be attested.
+    const bool uninterrupted = WaitForSingleObject(inherited[kWitnessStopStarted], 0) == WAIT_TIMEOUT;
+    retained->mode = KANO_PROCESS_MODE_CAPTURE;
+    retained->spawned = true;
+    retained->strict_unattended = true;
+    retained->job = handles[kWitnessJob].release();
+    retained->process_info.hProcess = handles[kWitnessWorker].release();
+    retained->process_info.dwProcessId = workerPid;
+    retained->stdout_read = handles[kWitnessStdout].release();
+    retained->stderr_read = handles[kWitnessStderr].release();
+    witness.mImpl->process = retained.release();
+    const auto cleaned = witness.Stop(InCleanupTimeoutMs);
+    witness.mImpl.reset(); // Close retained handles without repeating a timed-out cleanup.
+    return uninterrupted && cleaned.ok && cleaned.cleanup_complete;
+}
+#endif
 
 bool QueryIdentity(std::uint64_t InPid, Identity& OutIdentity, std::string& OutError) {
     OutIdentity = {}; OutError.clear();

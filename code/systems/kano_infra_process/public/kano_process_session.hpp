@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -30,8 +31,8 @@ struct SessionOptions {
     std::size_t stdout_max_bytes = 65536; // per operation, both must be positive
     std::size_t stderr_max_bytes = 65536;
     bool inherit_environment = true;
-    // Windows contained Sessions only: disable extension points at creation.
-    // Unsupported for detached launches and non-Windows Sessions.
+    // Windows contained Sessions and cleanup witnesses: disable extension
+    // points at creation. Unsupported for other detached and POSIX launches.
     bool disable_extension_points = false;
 };
 
@@ -48,10 +49,18 @@ struct SessionResult {
     bool stderr_truncated = false;
 };
 
+struct DetachedResult {
+    bool ok = false;
+    Identity identity;
+    unsigned long system_error = 0;
+    std::string message;
+};
+
 // Single-owner, single-thread API. No lifetime timeout. Explicit operation
 // budgets are monotonic; kernel calls/scheduling can exceed a requested budget.
 // Windows: child is suspended until a kill-on-close Job owns it. Child stdin,
-// stdout and stderr are the only inherited handles. Owner death kills the Job.
+// stdout and stderr are the only inherited handles. Owner death kills the Job
+// through kernel last-close or an explicitly authorized cleanup witness.
 // POSIX: executable is an absolute UTF-8 path; argv/cwd/environment pass as
 // exact UTF-8 bytes through execve. A process group owns non-escaping children.
 // Poll observes exit without reaping; Stop signals before reaping the root.
@@ -88,16 +97,26 @@ public:
     SessionResult Stop(int InTimeoutMs);
     SessionResult Close();
 
+#ifdef _WIN32
+    static constexpr std::size_t cleanup_witness_handle_count = 8;
+    // Launches a witness outside this Session's Job and retains any ancestor
+    // Job boundaries. Appends cleanup_witness_handle_count decimal handles to
+    // the supplied arguments. Success requires the witness to authorize the
+    // exact owner and worker before startup_timeout_ms expires.
+    DetachedResult LaunchCleanupWitness(const SessionOptions& InOptions);
+    // Consumes inherited handles in the witness process. InAuthorize receives
+    // handle-derived owner and worker identities, in that order. True requires
+    // verified cleanup of the original Job by the owner during normal Stop or
+    // by the witness after exact owner exit. Interrupted Stop can leave proof
+    // unavailable even when the witness succeeds in terminating the Job.
+    static bool WaitForCleanupWitness(const std::vector<std::string>& InInheritedHandles,
+        const std::function<bool(const Identity&, const Identity&)>& InAuthorize,
+        int InCleanupTimeoutMs);
+#endif
+
 private:
     struct Impl;
     std::unique_ptr<Impl> mImpl;
-};
-
-struct DetachedResult {
-    bool ok = false;
-    Identity identity;
-    unsigned long system_error = 0;
-    std::string message;
 };
 
 // No inherited handles or new per-launch owner Job. Survives immediate caller
