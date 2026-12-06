@@ -63,6 +63,41 @@ int main(int argc, char** argv) {
         std::printf("override=%s\n", value ? value : "absent");
         return 0;
     }
+    if (mode == "commit-limit-member") {
+        constexpr SIZE_T mib = 1024 * 1024;
+        void* small = VirtualAlloc(nullptr, 8 * mib, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void* large = VirtualAlloc(nullptr, 32 * mib, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        std::printf("member-small=%s\nmember-large=%s\n", small ? "committed" : "refused",
+            large ? "committed" : "refused");
+        if (large) VirtualFree(large, 0, MEM_RELEASE);
+        if (small) VirtualFree(small, 0, MEM_RELEASE);
+        return 0;
+    }
+    if (mode == "commit-limit-tree") {
+        constexpr SIZE_T mib = 1024 * 1024;
+        // Keep this allocation committed while the nested Session commits memory.
+        void* root = VirtualAlloc(nullptr, 36 * mib, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!root) return 11;
+        std::puts("root=committed");
+        kano::process::Session child;
+        kano::process::SessionOptions options;
+        options.executable = argv[0];
+        options.arguments = {"commit-limit-member"};
+        if (!child.Start(options).ok) return 12;
+        const auto deadline = GetTickCount64() + 3000;
+        while (GetTickCount64() < deadline) {
+            const auto result = child.Poll(20);
+            if (!result.ok) return 13;
+            std::fwrite(result.stdout_data.data(), 1, result.stdout_data.size(), stdout);
+            if (!result.running) {
+                VirtualFree(root, 0, MEM_RELEASE);
+                if (result.exit_code || !child.Close().cleanup_complete) return 14;
+                std::puts("commit-test-done");
+                return 0;
+            }
+        }
+        return 15;
+    }
     if (mode == "tree") {
         std::string command = std::string("\"") + argv[0] + "\" leaf";
         STARTUPINFOA startup{}; startup.cb = sizeof(startup);

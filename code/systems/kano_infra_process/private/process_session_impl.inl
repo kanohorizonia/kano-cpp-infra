@@ -298,7 +298,8 @@ bool Validate(const SessionOptions& InOptions) {
     if (InOptions.executable.empty() || InOptions.startup_timeout_ms <= 0 ||
         InOptions.cleanup_timeout_ms <= 0 || !InOptions.stdout_max_bytes ||
         !InOptions.stderr_max_bytes || InOptions.stdout_max_bytes == (size_t)-1 ||
-        InOptions.stderr_max_bytes == (size_t)-1) return false;
+        InOptions.stderr_max_bytes == (size_t)-1 ||
+        InOptions.max_job_commit_bytes > (std::numeric_limits<SIZE_T>::max)()) return false;
     std::wstring checked;
     if (!Wide(InOptions.executable, checked) || !Wide(InOptions.working_dir, checked)) return false;
     for (const auto& arg : InOptions.arguments) if (!Wide(arg, checked)) return false;
@@ -399,7 +400,7 @@ bool PosixText(const std::string& InText) {
 
 bool Validate(const SessionOptions& InOptions) {
     if (InOptions.executable.empty() || InOptions.executable.front() != '/' ||
-        InOptions.disable_extension_points ||
+        InOptions.disable_extension_points || InOptions.max_job_commit_bytes ||
         InOptions.startup_timeout_ms <= 0 || InOptions.cleanup_timeout_ms <= 0 ||
         !InOptions.stdout_max_bytes || !InOptions.stderr_max_bytes ||
         InOptions.stdout_max_bytes == (size_t)-1 || InOptions.stderr_max_bytes == (size_t)-1 ||
@@ -521,7 +522,7 @@ SessionResult Session::Start(const SessionOptions& InOptions) {
     if (!InputPipe(mImpl->input, childInput)) return SessionError("Cannot create process input", GetLastError());
     KanoProcessSessionLaunch extra{childInput, launch.environment.data(), launch.executable.c_str(),
         &launch.command[0], launch.directory.empty() ? nullptr : launch.directory.c_str(),
-        InOptions.disable_extension_points};
+        InOptions.disable_extension_points, static_cast<SIZE_T>(InOptions.max_job_commit_bytes)};
     KanoUnattendedProcessResult spawned{};
     spawned.status = KANO_UNATTENDED_PROCESS_COMPLETED;
     spawned.cleanup_complete = true;
@@ -972,6 +973,10 @@ SessionResult Session::Close() { return Stop(mImpl ? mImpl->options.cleanup_time
 #ifdef _WIN32
 DetachedResult Session::LaunchCleanupWitness(const SessionOptions& InOptions) {
     DetachedResult result;
+    if (InOptions.max_job_commit_bytes) {
+        result.message = "Job commit limit requires a contained Session";
+        return result;
+    }
     if (!mImpl || !mImpl->process || mImpl->witness_stop_verified || !Validate(InOptions)) {
         result.message = "Cleanup witness requires a live contained Session and valid launch options";
         return result;
@@ -1188,6 +1193,10 @@ bool QueryParent(const Identity& InIdentity, std::uint64_t& OutParent) {
 DetachedResult LaunchDetached(const SessionOptions& InOptions) {
     DetachedResult result;
 #ifdef _WIN32
+    if (InOptions.max_job_commit_bytes) {
+        result.message = "Job commit limit requires a contained Session";
+        return result;
+    }
     if (InOptions.disable_extension_points) {
         result.message = "Extension-point creation policy requires a contained Session";
         return result;

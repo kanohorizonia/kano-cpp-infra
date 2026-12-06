@@ -772,6 +772,31 @@ static void RunMitigationPolicyTests() {
         &parentAfter, sizeof(parentAfter)) != 0 && parentBefore.Flags == parentAfter.Flags,
         "child creation leaves parent extension-point policy unchanged");
 }
+
+static void RunJobCommitLimitTests() {
+    constexpr std::uint64_t limit = 64ULL * 1024 * 1024;
+    for (const auto commitLimit : {std::uint64_t{0}, limit}) {
+        auto options = Options("commit-limit-tree");
+        options.max_job_commit_bytes = commitLimit;
+        if (commitLimit) {
+            const auto detached = LaunchDetached(options);
+            Check(!detached.ok && !detached.identity.pid, "detached launch refuses a Job commit limit");
+        }
+        Session session;
+        const auto started = session.Start(options);
+        Check(started.ok, "Job commit fixture starts");
+        if (!started.ok) continue;
+        const auto output = started.stdout_data + Until(session, "commit-test-done", 4500);
+        Check(output.find("commit-test-done") != std::string::npos, "nested fixture completed");
+        Check(output.find("root=committed") != std::string::npos &&
+            output.find("member-small=committed") != std::string::npos,
+            "root and nested Job member commit within the limit");
+        const auto expected = commitLimit ? "member-large=refused" : "member-large=committed";
+        Check(output.find(expected) != std::string::npos,
+            "nested Job member respects the root's aggregate commit limit");
+        Check(session.Close().cleanup_complete, "Job commit fixture cleanup");
+    }
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -782,8 +807,12 @@ int main(int argc, char** argv) {
         std::printf("process_session_mitigation failures=%d\n", Failures);
         return Failures ? 1 : 0;
     }
+    RunJobCommitLimitTests();
 #else
     (void)argc; (void)argv;
+    auto options = Options("echo");
+    options.max_job_commit_bytes = 65536;
+    CheckInvalid(options, "POSIX refuses a Windows Job commit limit");
 #endif
     RunEnvironmentPolicyTests();
 #ifdef __APPLE__
