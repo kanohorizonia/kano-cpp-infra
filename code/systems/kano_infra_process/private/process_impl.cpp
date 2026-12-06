@@ -86,6 +86,7 @@ struct KanoProcessSessionLaunch {
     wchar_t* command_line;
     const wchar_t* working_dir;
     bool disable_extension_points;
+    SIZE_T max_job_commit_bytes;
 };
 
 static BOOL kano_process_create_session_child(KanoProcessSessionLaunch* launch,
@@ -900,7 +901,23 @@ static KanoProcess kano_process_spawn_internal(const KanoProcessOptions* options
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit_info;
             memset(&limit_info, 0, sizeof(limit_info));
             limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            const BOOL configured = SetInformationJobObject(proc->job, JobObjectExtendedLimitInformation, &limit_info, sizeof(limit_info));
+            const SIZE_T commit_limit = session_launch ? session_launch->max_job_commit_bytes : 0;
+            if (commit_limit) {
+                limit_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                limit_info.JobMemoryLimit = commit_limit;
+            }
+            BOOL configured = SetInformationJobObject(proc->job, JobObjectExtendedLimitInformation,
+                &limit_info, sizeof(limit_info));
+            if (configured && commit_limit) {
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION observed{};
+                configured = QueryInformationJobObject(proc->job, JobObjectExtendedLimitInformation,
+                    &observed, sizeof(observed), NULL);
+                if (configured && (observed.JobMemoryLimit != commit_limit ||
+                    observed.BasicLimitInformation.LimitFlags != limit_info.BasicLimitInformation.LimitFlags)) {
+                    configured = FALSE;
+                    SetLastError(ERROR_INVALID_DATA);
+                }
+            }
             const bool injected = strict_result && kano_process_injected_containment_failure();
             if (injected) SetLastError(ERROR_ACCESS_DENIED);
             const BOOL assigned = (!strict_result || configured) && !injected

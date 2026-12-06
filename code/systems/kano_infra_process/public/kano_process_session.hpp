@@ -34,6 +34,9 @@ struct SessionOptions {
     // Windows contained Sessions and cleanup witnesses: disable extension
     // points at creation. Unsupported for other detached and POSIX launches.
     bool disable_extension_points = false;
+    // Windows contained Sessions only. Limits committed memory across the Job.
+    // Zero preserves the default with no Session-imposed commit limit.
+    std::uint64_t max_job_commit_bytes = 0;
 };
 
 struct SessionResult {
