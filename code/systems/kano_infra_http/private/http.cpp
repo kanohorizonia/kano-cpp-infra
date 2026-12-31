@@ -79,9 +79,12 @@ std::string ValidateEndpoint(const std::string& InUrl, EndpointPolicy InPolicy) 
 }
 Response Perform(const Request& InRequest) {
     const auto base = ValidateEndpoint(InRequest.Endpoint, InRequest.Policy);
+    const auto requestLimit = InRequest.Policy == EndpointPolicy::LoopbackHttp && InRequest.Method == "POST"
+        ? 16u * 1024 * 1024 : 4u * 1024 * 1024;
     Check((InRequest.Method == "GET" || InRequest.Method == "POST") && !InRequest.Path.empty() && InRequest.Path.front() == '/' &&
         InRequest.Path.compare(0, 2, "//") != 0 && !Controls(InRequest.Path) && InRequest.Path.find_first_of("\\# ") == std::string::npos &&
-        (InRequest.Method == "POST" || InRequest.Body.empty()) && InRequest.Body.size() <= 4 * 1024 * 1024 &&
+        (InRequest.Method == "POST" || InRequest.Body.empty()) && InRequest.RequestBytes > 0 &&
+        InRequest.RequestBytes <= requestLimit && InRequest.Body.size() <= InRequest.RequestBytes &&
         InRequest.ResponseBytes > 0 && InRequest.ResponseBytes <= 64 * 1024 * 1024 && InRequest.TimeoutMs > 0 &&
         (InRequest.Accept == "application/json" || InRequest.Accept == "image/png") && InRequest.Bearer.size() <= 8192 && !Controls(InRequest.Bearer));
     Transfer transfer{InRequest, {}, false}; if (transfer.Cancelled()) throw Error(Failure::Cancelled);

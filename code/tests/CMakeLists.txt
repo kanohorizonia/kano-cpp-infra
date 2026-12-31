@@ -14,6 +14,14 @@ if(NOT TARGET KanoInfra::config)
     add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../systems/kano_infra_config"
                      "${CMAKE_CURRENT_BINARY_DIR}/config")
 endif()
+if(TARGET KanoInfra::http)
+    add_executable(kano_http_budget_tests http_budget_tests.cpp)
+    target_link_libraries(kano_http_budget_tests PRIVATE KanoInfra::http KanoInfra::unattended)
+    add_test(NAME infra.http_budget COMMAND kano_http_budget_tests)
+    set_tests_properties(infra.http_budget PROPERTIES
+        TIMEOUT 30 ENVIRONMENT "KANO_UNATTENDED=1" LABELS "http")
+endif()
+
 add_executable(kano_config_buffer_tests config_buffer_tests.cpp)
 target_link_libraries(kano_config_buffer_tests PRIVATE KanoInfra::config KanoInfra::unattended)
 add_test(NAME infra.config_buffer COMMAND kano_config_buffer_tests)

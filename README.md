@@ -131,6 +131,11 @@ and host, and supports cooperative connection cancellation. Errors contain a
 fixed safe message and the received HTTP status when available, including body
 overflow; no URL, bearer or response bytes appear in exceptions.
 
+`Request::RequestBytes` defaults to 4 MiB. Loopback HTTP POST callers can set
+a positive request budget up to 16 MiB. Other requests retain the 4 MiB ceiling.
+`ResponseBytes` is independent. An invalid budget or oversized request is
+rejected before any connection attempt.
+
 `LoopbackHttp` requires an explicit loopback HTTP port. `PrivateControl` also
 permits literal RFC1918 or ULA addresses over verified HTTPS. Hostnames other
 than normalized localhost, credentials in URLs, public addresses, fragments and

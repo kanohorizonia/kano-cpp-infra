@@ -22,6 +22,8 @@ struct Request {
     std::size_t ResponseBytes = 4 * 1024 * 1024;
     int TimeoutMs = 5000;
     std::function<bool()> Cancelled = [] { return false; };
+    // Only loopback POST may opt into a request body larger than 4 MiB.
+    std::size_t RequestBytes = 4 * 1024 * 1024;
 };
 struct Response { long Status = 0; std::string Bytes, ContentType; };
 // One transfer, no retry/redirect/proxy/netrc. Cancellation affects this connection only.
